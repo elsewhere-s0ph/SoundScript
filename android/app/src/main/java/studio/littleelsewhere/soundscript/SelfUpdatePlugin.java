@@ -1,11 +1,14 @@
 package studio.littleelsewhere.soundscript;
 
+import android.Manifest;
 import android.app.DownloadManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -13,8 +16,14 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
+import androidx.work.Constraints;
+import androidx.work.ExistingPeriodicWorkPolicy;
+import androidx.work.NetworkType;
+import androidx.work.PeriodicWorkRequest;
+import androidx.work.WorkManager;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -23,6 +32,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.File;
 import java.io.FileInputStream;
 import java.security.MessageDigest;
+import java.util.concurrent.TimeUnit;
 
 @CapacitorPlugin(name = "SelfUpdate")
 public class SelfUpdatePlugin extends Plugin {
@@ -32,6 +42,10 @@ public class SelfUpdatePlugin extends Plugin {
     private BroadcastReceiver receiver = null;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Runnable poller = null;
+
+    private SharedPreferences prefs() {
+        return getContext().getSharedPreferences("ss_update", Context.MODE_PRIVATE);
+    }
 
     private boolean canInstallNow() {
         return Build.VERSION.SDK_INT < 26 || getContext().getPackageManager().canRequestPackageInstalls();
@@ -69,6 +83,46 @@ public class SelfUpdatePlugin extends Plugin {
         } catch (Exception e) {
             call.reject("settings: " + e.getMessage());
         }
+    }
+
+    @PluginMethod
+    public void scheduleBackgroundChecks(PluginCall call) {
+        boolean enabled = call.getBoolean("enabled", true);
+        prefs().edit().putBoolean("bg_enabled", enabled).apply();
+        WorkManager wm = WorkManager.getInstance(getContext());
+        if (enabled) {
+            Constraints constraints = new Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED).build();
+            PeriodicWorkRequest req = new PeriodicWorkRequest.Builder(
+                    UpdateCheckWorker.class, 12, TimeUnit.HOURS)
+                    .setConstraints(constraints).build();
+            wm.enqueueUniquePeriodicWork("ss-update-check",
+                    ExistingPeriodicWorkPolicy.KEEP, req);
+        } else {
+            wm.cancelUniqueWork("ss-update-check");
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void consumeOpenUpdateFlag(PluginCall call) {
+        boolean open = prefs().getBoolean("open_update", false);
+        if (open) prefs().edit().putBoolean("open_update", false).apply();
+        JSObject ret = new JSObject();
+        ret.put("open", open);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestNotificationPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= 33
+                && ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS)
+                   != PackageManager.PERMISSION_GRANTED
+                && getActivity() != null) {
+            ActivityCompat.requestPermissions(getActivity(),
+                    new String[]{ Manifest.permission.POST_NOTIFICATIONS }, 42);
+        }
+        call.resolve();
     }
 
     @PluginMethod
