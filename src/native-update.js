@@ -1,13 +1,15 @@
 /* ===== SoundScript · self-update nativo (APK) =====
-   Solo in Capacitor. Controlla l'ultima release GitHub, confronta la versione
-   installata (letta dal PackageManager, non dal bundle), e se superiore propone
-   download interno + verifica SHA-256 + installer di sistema.
-   Primo volta: guida al permesso "Installa app sconosciute", ricontrollo al resume.
-   La PWA web non entra mai qui. */
+   Solo in Capacitor. Check release GitHub (redirect, niente API), confronto
+   versione, download interno + SHA-256 + installer di sistema.
+   Background: WorkManager 12h -> notifica arricchita -> deep link al dialog.
+   Opt-out in Info. La PWA web non entra mai qui. */
 
 import "./native-update.css";
 
 const API = "https://api.github.com/repos/elsewhere-s0ph/SoundScript/releases/latest";
+const BG_KEY = "ss-bg-updates";
+const CHECK_KEY = "ss-last-check";
+const TWELVE_H = 12 * 3600 * 1000;
 
 function isNative() {
   try { return !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()); }
@@ -39,7 +41,8 @@ const STR = {
     downloading: "Download in corso…", verifying: "Verifica checksum SHA-256…",
     installing: "Installer di sistema aperto", installingDesc: "Conferma «Aggiorna» nell'installer. I tuoi dati saranno conservati.",
     error: "Aggiornamento non riuscito",
-    noPlugin: "Plugin nativo non disponibile."
+    bgTitle: "Aggiornamenti in background",
+    bgDesc: "Controlla una nuova release ogni 12 ore e mostra una notifica. Nessun token, nessun server nostro."
   },
   en: {
     checking: "Checking for updates…", checkingDesc: "Comparing with the latest GitHub release.",
@@ -55,7 +58,8 @@ const STR = {
     downloading: "Downloading…", verifying: "Verifying SHA-256 checksum…",
     installing: "System installer opened", installingDesc: "Confirm “Update” in the installer. Your data will be kept.",
     error: "Update failed",
-    noPlugin: "Native plugin not available."
+    bgTitle: "Background updates",
+    bgDesc: "Check for a new release every 12 hours and show a notification. No token, no server of ours."
   }
 };
 function T(k) { const d = STR[lang()] || STR.it; return d[k] !== undefined ? d[k] : k; }
@@ -68,6 +72,14 @@ function cmp(a, b) {
     if (x < y) return -1;
   }
   return 0;
+}
+function bgEnabled() {
+  try { const v = localStorage.getItem(BG_KEY); return v === null ? true : v === "1"; }
+  catch (e) { return true; }
+}
+function due() {
+  const last = Number(localStorage.getItem(CHECK_KEY) || 0);
+  return Date.now() - last > TWELVE_H;
 }
 
 let overlay = null, pending = null, openedSettings = false, listenersOn = false, autoTimer = null;
@@ -127,7 +139,7 @@ function setState(s, msg) {
       if (a === "close") close();
       else if (a === "install") startDownload();
       else if (a === "settings") openSettings();
-      else if (a === "retry") { if (pending) begin(); else run(); }
+      else if (a === "retry") { if (pending) begin(); else run(false); }
     });
   });
 }
@@ -154,15 +166,22 @@ function ensureListeners() {
 }
 
 async function handleResume() {
-  if (!openedSettings) return;
-  openedSettings = false;
   const p = plugin();
   if (!p) return;
   try {
-    const ci = await p.canInstall();
-    if (ci.allowed) begin();
-    else setState("permdenied");
-  } catch (e) { setState("permdenied"); }
+    const f = await p.consumeOpenUpdateFlag();
+    if (f && f.open) { run(false); return; }
+  } catch (e) {}
+  if (openedSettings) {
+    openedSettings = false;
+    try {
+      const ci = await p.canInstall();
+      if (ci.allowed) begin();
+      else setState("permdenied");
+    } catch (e) { setState("permdenied"); }
+    return;
+  }
+  if (due()) run(true);
 }
 
 async function openSettings() {
@@ -193,12 +212,14 @@ async function begin() {
   } catch (e) { setState("error", String(e)); }
 }
 
-async function run() {
+/* silent=true: check in background al resume; mostra il dialog solo se c'è update. */
+async function run(silent) {
   if (!isNative()) return false;
   const p = plugin();
   if (!p) return false;
   ensureListeners();
-  setState("checking");
+  localStorage.setItem(CHECK_KEY, String(Date.now()));
+  if (!silent) setState("checking");
   try {
     const iv = await p.getInstalledVersion();
     const res = await fetch(API, { headers: { Accept: "application/vnd.github+json" } });
@@ -218,13 +239,60 @@ async function run() {
     if (cmp(latest, iv.versionName) > 0) {
       pending = { url: asset.browser_download_url, sha, latest, current: iv.versionName };
       setState("available");
-    } else {
+    } else if (!silent) {
       setState("uptodate");
     }
   } catch (e) {
-    setState("error", String(e && e.message ? e.message : e));
+    if (!silent) setState("error", String(e && e.message ? e.message : e));
   }
   return true;
 }
 
-window.__ssNativeUpdate = run;
+async function applyBackground(enabled) {
+  try { localStorage.setItem(BG_KEY, enabled ? "1" : "0"); } catch (e) {}
+  const p = plugin();
+  if (!p) return;
+  try {
+    await p.scheduleBackgroundChecks({ enabled });
+    if (enabled) await p.requestNotificationPermission();
+  } catch (e) {}
+}
+window.__ssSetBackgroundChecks = applyBackground;
+
+/* Toggle opt-out in Info, iniettato senza toccare main.js */
+function injectToggle() {
+  const anchor = document.getElementById("checkUpdateBtn");
+  if (!anchor || document.getElementById("bgUpdateToggle")) return;
+  const row = anchor.closest(".settings-item");
+  if (!row) return;
+  const html =
+    '<div class="settings-item"><div><div class="settings-item-title">' + T("bgTitle") +
+    '</div><div class="settings-item-desc">' + T("bgDesc") +
+    '</div></div><label class="switch"><input type="checkbox" id="bgUpdateToggle"' +
+    (bgEnabled() ? " checked" : "") + '><span class="track"></span></label></div>';
+  row.insertAdjacentHTML("beforebegin", html);
+  const t = document.getElementById("bgUpdateToggle");
+  if (t) t.onchange = () => applyBackground(t.checked);
+}
+
+async function init() {
+  if (!isNative()) return;
+  const p = plugin();
+  if (!p) return;
+  ensureListeners();
+  injectToggle();
+  /* re-inietta dopo un cambio lingua (render ricostruisce il DOM) */
+  const app = document.getElementById("app");
+  if (app && window.MutationObserver) {
+    new MutationObserver(() => injectToggle()).observe(app, { childList: true, subtree: true });
+  }
+  try { await applyBackground(bgEnabled()); } catch (e) {}
+  try {
+    const f = await p.consumeOpenUpdateFlag();
+    if (f && f.open) { run(false); return; }
+  } catch (e) {}
+  if (due()) run(true);
+}
+
+window.__ssNativeUpdate = () => run(false);
+init();
