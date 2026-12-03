@@ -1,0 +1,30 @@
+name: kit
+description: "Rigenera il logo kit SoundScript (marchio reale) e lo commit-ta in public/kit."
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/gen-logo-kit.mjs"
+
+permissions:
+  contents: write
+
+jobs:
+  kit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm install --no-audit --no-fund
+      - run: node scripts/gen-logo-kit.mjs
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/kit
+          git diff --cached --quiet || { git commit -m "chore(assets): rigenera logo kit"; git push origin HEAD:main; }
